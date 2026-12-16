@@ -1,0 +1,4 @@
+# ChessRobot vision sidecar dependencies.
+# Install with:  python -m pip install -r vision/requirements.txt
+ultralytics>=8.1
+pillow>=10.0

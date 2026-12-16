@@ -1,0 +1,12 @@
+# Line endings: blobs are stored in the repository with LF and checkouts get LF on
+# every platform, so gofmt, go vet, diff and the Python/vision tooling behave the
+# same on Windows and Linux regardless of the developer's global core.autocrlf.
+* text=auto eol=lf
+
+# Binary assets are never line-ending converted.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.stl binary
+*.step binary
+*.FCStd binary

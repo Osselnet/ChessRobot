@@ -1,0 +1,47 @@
+# Binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+build/
+
+# Test binary
+*.test
+
+# Output
+*.out
+
+# Go workspace
+go.work
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# PlatformIO build artifacts
+.pio/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Vision: training datasets and trained weights
+datasets/
+runs/
+*.pt
+
+# FreeCAD scratch space for the arm design (contains ~36 MB .FCStd snapshots and
+# STL backups). Not part of the project; keep it out of the repository.
+_armwork/
+
+# FreeCAD documents and Python caches (vision sidecar)
+*.FCStd
+*.FCStd1
+__pycache__/
+*.pyc

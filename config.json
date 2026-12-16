@@ -1,0 +1,140 @@
+{
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8080
+  },
+  "serial": {
+    "port": "COM3",
+    "baud_rate": 115200,
+    "timeout_ms": 15000
+  },
+  "marlin": {
+    "handshake": true,
+    "use_checksums": false,
+    "home_axes": "XYZ",
+    "feedrate_units_min": 1800
+  },
+  "robot": {
+    "board_origin_x_mm": -120.0,
+    "board_origin_y_mm": 130.0,
+    "square_size_mm": 30.0,
+    "home": {
+      "x_mm": 230.0,
+      "y_mm": 60.0,
+      "z_mm": 150.0
+    },
+    "z_travel_mm": 100.0,
+    "z_pick_mm": 5.0,
+    "z_place_mm": 5.0,
+    "travel_speed_mm_s": 100,
+    "pick_speed_mm_s": 50,
+    "tray": {
+      "x_mm": 170.0,
+      "y_mm": 130.0,
+      "step_x_mm": 24.0,
+      "step_y_mm": 24.0,
+      "columns": 6,
+      "z_mm": 5.0
+    }
+  },
+  "arm_dimensions": {
+    "base_height_mm": 73.0,
+    "shoulder_offset_mm": 47.0,
+    "upper_arm_mm": 182.0,
+    "forearm_mm": 188.0,
+    "tool_offset_mm": 0.0,
+    "tool_drop_mm": 0.0
+  },
+  "stepper": {
+    "steps_per_rev": 200,
+    "microsteps": 16,
+    "max_speed_rpm": 300
+  },
+  "servo": {
+    "index": 0,
+    "open_angle_deg": 0,
+    "close_angle_deg": 90,
+    "speed_ms": 500
+  },
+  "joints": {
+    "base": {
+      "axis": "X",
+      "min_deg": 5.0,
+      "max_deg": 145.0,
+      "home_deg": 0.0,
+      "steps_per_deg": 45.3333,
+      "invert": false
+    },
+    "shoulder": {
+      "axis": "Y",
+      "min_deg": 10.0,
+      "max_deg": 140.0,
+      "home_deg": 45.0,
+      "steps_per_deg": 45.3333,
+      "invert": false
+    },
+    "elbow": {
+      "axis": "Z",
+      "min_deg": -165.0,
+      "max_deg": 0.0,
+      "home_deg": -38.0,
+      "steps_per_deg": 45.3333,
+      "invert": false
+    },
+    "elbow_up": true
+  },
+  "engine": {
+    "enabled": true,
+    "path": "C:\\Users\\Oleg\\Work\\ChessBot\\разное\\stockfish-windows-x86-64-universal\\stockfish\\stockfish-windows-x86-64-universal.exe",
+    "threads": 2,
+    "hash": 128,
+    "multipv": 1,
+    "skill_level": 20,
+    "uci_elo": 0,
+    "movetime_ms": 1000,
+    "depth": 0
+  },
+  "camera": {
+    "enabled": true,
+    "device": "Webcam C170",
+    "input_format": "dshow",
+    "width": 640,
+    "height": 480,
+    "fps": 30,
+    "ffmpeg_path": "C:\\Users\\Oleg\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-9.1-full_build\\bin\\ffmpeg.exe",
+    "mock": false
+  },
+  "vision": {
+    "enabled": true,
+    "url": "",
+    "auto_start": true,
+    "python": "",
+    "script": "vision/service.py",
+    "port": 8756,
+    "model": "yolov8n.pt",
+    "weights": "",
+    "confidence": 0.25,
+    "imgsz": 640,
+    "epochs": 100,
+    "dataset_dir": "datasets/pieces",
+    "calibration": {
+      "corners": [[0, 0], [0, 0], [0, 0], [0, 0]]
+    }
+  },
+  "hmi": {
+    "enabled": false,
+    "device": "/dev/hidraw0",
+    "display_device": "",
+    "report_size": 8,
+    "width": 16,
+    "height": 4,
+    "long_press_ms": 800,
+    "refresh_ms": 500,
+    "backlight": true,
+    "buttons": {
+      "ok_bit": 0,
+      "next_bit": 1,
+      "prev_bit": 2
+    }
+  }
+}
