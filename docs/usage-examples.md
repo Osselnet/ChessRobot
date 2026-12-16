@@ -42,6 +42,10 @@ curl -s localhost:8080/api/board | jq
 {
   "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
   "side_to_move": "white",
+  "human_side": "white",
+  "robot_side": "black",
+  "human_to_move": true,
+  "robot_to_move": false,
   "status": "playing",
   "in_check": false,
   "game_over": false,
@@ -51,6 +55,9 @@ curl -s localhost:8080/api/board | jq
   "captured_count": 0
 }
 ```
+
+`human_side`/`robot_side` фиксируются до партии, `human_to_move`/`robot_to_move`
+показывают, чья сейчас очередь.
 
 ### Легальные ходы с клетки
 
@@ -62,9 +69,26 @@ curl -s "localhost:8080/api/moves?square=e2" | jq
 { "square": "e2", "moves": ["e2e3", "e2e4"] }
 ```
 
+### Новая партия и выбор цвета
+
+Цвет человека выбирается до партии; сторона робота — противоположная и дальше
+не меняется.
+
+```bash
+# Человек играет чёрными, робот (Stockfish) — белыми и ходит первым
+curl -s -XPOST localhost:8080/api/game/new \
+  -H 'Content-Type: application/json' -d '{"human_color":"black"}' | jq
+# {"fen":"...","side_to_move":"white","human_side":"black","robot_side":"white",
+#  "human_to_move":false,"robot_to_move":true,"...":"..."}
+
+# Без поля human_color сохраняется текущий выбор (по умолчанию белые)
+curl -s -XPOST localhost:8080/api/game/new | jq
+```
+
 ### Сброс / загрузка позиции
 
 ```bash
+# Начать заново с теми же цветами
 curl -s -XPOST localhost:8080/api/board/reset | jq
 
 curl -s -XPOST localhost:8080/api/board/load \
@@ -72,9 +96,12 @@ curl -s -XPOST localhost:8080/api/board/load \
   -d '{"fen":"rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"}' | jq
 ```
 
-## Ходы
+## Ходы человека
 
-### Сделать ход (и выполнить его на руке)
+### Зафиксировать ход, сделанный руками
+
+Человек переставляет фигуры сам: эндпоинт проверяет ход и записывает его, рука
+не двигается (`executed` остаётся `false`). Ход за сторону робота отклоняется.
 
 ```bash
 curl -s -XPOST localhost:8080/api/move \
@@ -86,32 +113,47 @@ curl -s -XPOST localhost:8080/api/move \
 {
   "move": "e2e4",
   "san": "e4",
-  "executed": true,
+  "executed": false,
   "state": { "fen": "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1", "..." : "..." }
 }
 ```
 
 Поле `captured`, `castle`, `en_passant`, `promotion` появляются, когда ход их
-подразумевает (взятая фигура автоматически уезжает в лоток).
+подразумевает.
 
-### Ход без движения руки
-
-```bash
-curl -s -XPOST localhost:8080/api/move \
-  -H 'Content-Type: application/json' \
-  -d '{"move":"g1f3","execute":false}' | jq
-```
-
-Недопустимый ход:
+Недопустимый ход и ход не своей стороны:
 
 ```bash
 curl -s -XPOST localhost:8080/api/move \
   -H 'Content-Type: application/json' \
   -d '{"move":"e2e5"}'
 # {"error":"illegal move: e2e5"}   (HTTP 422)
+
+curl -s -XPOST localhost:8080/api/move \
+  -H 'Content-Type: application/json' \
+  -d '{"move":"e7e5"}'
+# {"error":"not the human's turn: white to move"}   (HTTP 403)
 ```
 
+### Ход человека по камере
+
+```bash
+# Камера видит расстановку после хода человека — ход фиксируется в истории
+curl -s -XPOST localhost:8080/api/vision/scan | jq
+# {"applied":{"applied":true,"move":"e2e4","san":"e4","loaded":false,"state":{...}},"result":{...}}
+```
+
+Если расстановку не объясняет ровно один легальный ход человека, распознанная
+позиция загружается целиком (`"loaded": true`). Права на рокировку и поле взятия
+на проходе камера не видит, поэтому ход распознаётся только по расстановке.
+
 ## Движок (Stockfish)
+
+Анализ доступен для любой позиции, кроме текущей позиции партии, когда ход за
+человеком: её движок не разбирает, иначе человек получил бы подсказку
+(`403 {"error":"engine analysis of the human's turn is disabled: ..."}`).
+Позиция партии всегда задаётся без `fen` (или тем же `fen`) — так проще всего не
+попасть на этот запрет.
 
 ### Анализ позиции
 
@@ -130,10 +172,11 @@ curl -s -XPOST localhost:8080/api/engine/bestmove \
 # {"best_move":"e2e4","score":"+0.32","final":{...}}
 ```
 
-### Движок играет за сторону, чья очередь
+### Движок играет за сторону робота
 
-Без `fen` используется текущая позиция партии; при `execute:true` (по умолчанию)
-ход сразу выполняется на руке.
+Позиция всегда берётся из партии; при `execute:true` (по умолчанию) ход сразу
+выполняется на руке. Пока очередь человека, эндпоинт отвечает
+`409 {"error":"the engine plays only the robot's side: it is the human's turn"}`.
 
 ```bash
 curl -s -XPOST localhost:8080/api/engine/play \
@@ -195,20 +238,33 @@ curl -s -XPOST localhost:8080/api/hmi/event -d '{"button":"ok","kind":"long"}'
 Если панель отключена в конфиге (`hmi.enabled: false`), оба эндпоинта
 отвечают `503`.
 
+Меню: **New game** (текущий цвет), **Play as White**, **Play as Black** —
+цвет выбирается до партии; **Engine move** — ход движка за робота; **Scan
+board** — распознать доску; homing, калибровка, захват, подсветка, **About**.
+В покое экран показывает, чья очередь и кто этой стороной играет
+(`White: you`, `Black: robot`).
+
 ## Типовой сценарий партии
 
-1. `POST /api/board/reset`
+1. `POST /api/game/new {"human_color":"white"}` — выбор цвета человека
 2. `POST /api/robot/home`
-3. Ходит человек: `POST /api/move {"move":"e2e4"}`
-4. Отвечает движок: `POST /api/engine/play {"movetime_ms":1000}`
+3. Ходит человек (сам переставляет фигуры): `POST /api/move {"move":"e2e4"}`
+   или скан камерой: `POST /api/vision/scan`
+4. Отвечает движок за робота: `POST /api/engine/play {"movetime_ms":1000}`
 5. Повторять шаги 3–4 до конца; состояние всегда в `GET /api/board`.
+   Пока очередь человека, `POST /api/engine/analyze` и `/api/engine/bestmove`
+   отвечают `403` — подсказок нет.
+
+Если человек играет чёрными, после шага 2 сразу идёт шаг 4: первый ход робота.
 
 ## Обработка ошибок
 
 | Код | Когда | Пример тела |
 |-----|-------|-------------|
 | `400` | Битый JSON, FEN или клетка | `{"error":"invalid square: z9"}` |
+| `403` | Ход/анализ не своей стороны | `{"error":"not the human's turn: white to move"}` |
 | `404` | Неизвестный путь | `{"error":"not found"}` |
+| `409` | Ход движка, когда очередь человека | `{"error":"the engine plays only the robot's side: it is the human's turn"}` |
 | `422` | Недопустимый ход | `{"error":"illegal move: e2e5"}` |
 | `502` | Ошибка робота/движка | `{"error":"travel above target: unreachable"}` |
 | `503` | Stockfish недоступен | `{"error":"stockfish engine is not available"}` |

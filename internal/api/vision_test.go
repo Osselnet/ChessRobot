@@ -24,15 +24,77 @@ func testCalibration() vision.Calibration {
 // reporting the standard opening position.
 func newVisionServer(t *testing.T) (*Server, *game.Game) {
 	t.Helper()
+	return newVisionServerSeeing(t, vision.StartPositionDetections(testCalibration()))
+}
+
+// newVisionServerSeeing builds an API server whose mock detector always reports
+// dets, so a scan can be told to see a particular position.
+func newVisionServerSeeing(t *testing.T, dets []vision.Detection) (*Server, *game.Game) {
+	t.Helper()
 	controller := robot.NewController(nil, robot.DefaultConfig(), robot.DefaultDimensions())
 	g := game.New(controller)
 
 	cal := testCalibration()
 	cam := camera.New(camera.Config{Mock: true, Width: 200, Height: 200})
-	det := vision.NewMockDetector("mock-yolov8n", vision.StartPositionDetections(cal))
+	det := vision.NewMockDetector("mock-yolov8n", dets)
 	svc := vision.NewService(cam, vision.NewRecognizer(det, cal, 0.25))
 
 	return NewServer(Options{Camera: cam, Vision: svc, Game: g, Robot: controller}), g
+}
+
+// afterE4Detections is the opening position with the e2 pawn standing on e4, as
+// the camera would see it once the human has played e2e4 by hand.
+func afterE4Detections(cal vision.Calibration) []vision.Detection {
+	dets := vision.StartPositionDetections(cal)
+	e2, ok := vision.DetectionAt(cal, 4, 1, "white_pawn", 0.99)
+	if !ok {
+		return dets
+	}
+	out := make([]vision.Detection, 0, len(dets)+1)
+	for _, d := range dets {
+		if d.Box == e2.Box {
+			continue
+		}
+		out = append(out, d)
+	}
+	if e4, ok := vision.DetectionAt(cal, 4, 3, "white_pawn", 0.99); ok {
+		out = append(out, e4)
+	}
+	return out
+}
+
+func TestVisionScanRecordsHumanMove(t *testing.T) {
+	s, g := newVisionServerSeeing(t, afterE4Detections(testCalibration()))
+
+	rec := do(t, s, http.MethodPost, "/api/vision/scan", `{}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("scan status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Applied struct {
+			Move   string `json:"move"`
+			SAN    string `json:"san"`
+			Loaded bool   `json:"loaded"`
+		} `json:"applied"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode scan: %v", err)
+	}
+	// The scan is recognised as the human's move, so it is recorded with its
+	// SAN rather than replacing the game with a raw FEN load.
+	if resp.Applied.Move != "e2e4" || resp.Applied.SAN != "e4" || resp.Applied.Loaded {
+		t.Fatalf("applied = %+v", resp.Applied)
+	}
+	if got := g.FEN(); !strings.HasPrefix(got, "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b") {
+		t.Errorf("game fen after scan = %s", got)
+	}
+	if h := g.State().MoveHistory; len(h) != 1 || h[0] != "e4" {
+		t.Errorf("move history = %v", h)
+	}
+	// The robot is to move, so the scan did not hand the turn back to the human.
+	if !g.RobotToMove() {
+		t.Error("after the recognised move the robot should be to move")
+	}
 }
 
 func TestCameraEndpoints(t *testing.T) {

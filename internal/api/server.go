@@ -98,6 +98,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/moves", s.handleMoves)
 	mux.HandleFunc("POST /api/board/reset", s.handleBoardReset)
 	mux.HandleFunc("POST /api/board/load", s.handleBoardLoad)
+	mux.HandleFunc("POST /api/game/new", s.handleGameNew)
 	mux.HandleFunc("POST /api/move", s.handleMove)
 
 	mux.HandleFunc("GET /api/robot/status", s.handleRobotStatus)
@@ -260,10 +261,45 @@ func (s *Server) handleMoves(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"square": square, "moves": moves})
 }
 
+// handleBoardReset returns the board to the opening position, keeping the
+// colours the game was started with.
 func (s *Server) handleBoardReset(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.game.Reset())
 }
 
+// handleGameNew starts a new game and fixes the human's colour. The colour is
+// chosen before the game starts and then holds for the whole game: the human
+// plays it and the engine plays the other side. Use /api/board/reset to restart
+// with the same colours.
+func (s *Server) handleGameNew(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		HumanColor string `json:"human_color"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		s.badRequest(w, err)
+		return
+	}
+	color := s.game.HumanColor()
+	if strings.TrimSpace(req.HumanColor) != "" {
+		c, err := game.ParseColor(req.HumanColor)
+		if err != nil {
+			s.badRequest(w, err)
+			return
+		}
+		color = c
+	}
+	state, err := s.game.NewGame(color)
+	if err != nil {
+		s.badRequest(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, state)
+}
+
+// handleBoardLoad loads an arbitrary position. The colours chosen for the game
+// are kept: whether it is the human's or the robot's turn follows the side to
+// move of the loaded FEN, so a position may be inspected or set up for a
+// post-mortem without changing who plays which side.
 func (s *Server) handleBoardLoad(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		FEN string `json:"fen"`
@@ -284,10 +320,13 @@ func (s *Server) handleBoardLoad(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, state)
 }
 
+// handleMove records a move made by the human. The human moves the pieces by
+// hand, so the arm is never asked to execute the move here, and moves for the
+// robot's side are refused: those are played by the engine through
+// /api/engine/play or the local panel.
 func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Move    string `json:"move"`
-		Execute *bool  `json:"execute"`
+		Move string `json:"move"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		s.badRequest(w, err)
@@ -297,14 +336,14 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 		s.badRequest(w, errors.New("'move' is required (e.g. 'e2e4')"))
 		return
 	}
-	execute := true
-	if req.Execute != nil {
-		execute = *req.Execute
-	}
 
-	res, err := s.game.Move(req.Move, execute)
+	res, err := s.game.HumanMove(req.Move)
 	if err != nil {
-		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		status := http.StatusUnprocessableEntity
+		if s.game.State().RobotToMove {
+			status = http.StatusForbidden
+		}
+		writeError(w, status, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -456,6 +495,10 @@ func (s *Server) handleEngineAnalyze(w http.ResponseWriter, r *http.Request) {
 		s.badRequest(w, err)
 		return
 	}
+	if err := s.rejectHintForHuman(req.FEN); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
 
 	infos, best, err := s.analyse(req)
 	if err != nil {
@@ -463,6 +506,25 @@ func (s *Server) handleEngineAnalyze(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, analysisResponse(best, infos))
+}
+
+// rejectHintForHuman refuses engine analysis of the human's turn. The human
+// plays alone: the engine is there to move the robot's pieces, not to advise
+// the opponent. An explicit FEN for any other position (a drill, a post-mortem)
+// is still allowed.
+func (s *Server) rejectHintForHuman(fen string) error {
+	fen = strings.TrimSpace(fen)
+	gameFEN := s.game.FEN()
+	if fen == "" {
+		fen = gameFEN
+	}
+	if game.PositionKey(fen) != game.PositionKey(gameFEN) {
+		return nil
+	}
+	if s.game.HumanToMove() {
+		return errors.New("engine analysis of the human's turn is disabled: the human plays without hints")
+	}
+	return nil
 }
 
 func (s *Server) analyse(req analyzeRequest) ([]engine.Info, string, error) {
@@ -515,6 +577,10 @@ func (s *Server) handleEngineBestMove(w http.ResponseWriter, r *http.Request) {
 		s.badRequest(w, err)
 		return
 	}
+	if err := s.rejectHintForHuman(req.FEN); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	infos, best, err := s.analyse(req)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
@@ -528,11 +594,17 @@ func (s *Server) handleEngineBestMove(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleEnginePlay asks the engine to choose a move for the side to move. When
+// handleEnginePlay asks the engine to play the robot's side. The engine only
+// ever moves the robot's pieces: the request is refused when the human is to
+// move, so the engine cannot be used to suggest moves for the human. When
 // execute is true (the default) the move is also played on the robot.
 func (s *Server) handleEnginePlay(w http.ResponseWriter, r *http.Request) {
 	if s.engine == nil {
 		writeError(w, http.StatusServiceUnavailable, "stockfish engine is not available")
+		return
+	}
+	if !s.game.RobotToMove() {
+		writeError(w, http.StatusConflict, "the engine plays only the robot's side: it is the human's turn")
 		return
 	}
 	var req analyzeRequest
@@ -540,9 +612,9 @@ func (s *Server) handleEnginePlay(w http.ResponseWriter, r *http.Request) {
 		s.badRequest(w, err)
 		return
 	}
-	if strings.TrimSpace(req.FEN) == "" {
-		req.FEN = s.game.FEN()
-	}
+	// The position always comes from the game: the engine's turn is the
+	// robot's turn, and no other position may be played onto the board.
+	req.FEN = s.game.FEN()
 
 	infos, best, err := s.analyse(req)
 	if err != nil {
@@ -559,7 +631,7 @@ func (s *Server) handleEnginePlay(w http.ResponseWriter, r *http.Request) {
 		"analysis": analysisResponse(best, infos),
 	}
 	if best != "" && best != "(none)" {
-		mv, err := s.game.Move(best, execute)
+		mv, err := s.game.EngineMove(best, execute)
 		if err != nil {
 			writeError(w, http.StatusUnprocessableEntity, err.Error())
 			return
@@ -677,8 +749,9 @@ func (s *Server) handleVisionDetect(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"detections": dets, "count": len(dets)})
 }
 
-// handleVisionScan recognises the whole board and optionally loads the result
-// into the game.
+// handleVisionScan recognises the whole board. With apply (the default) the
+// scanned position is reconciled with the game: a move the human made by hand is
+// recognised and recorded, anything else loads the position as it was scanned.
 func (s *Server) handleVisionScan(w http.ResponseWriter, r *http.Request) {
 	if s.vision == nil {
 		writeError(w, http.StatusServiceUnavailable, "vision is not available")
@@ -698,6 +771,12 @@ func (s *Server) handleVisionScan(w http.ResponseWriter, r *http.Request) {
 		s.badRequest(w, err)
 		return
 	}
+	// The side to move after the scan is the human's side when the scan fixes a
+	// human move; the detector is asked for it so the result FEN is complete.
+	side := strings.TrimSpace(req.SideToMove)
+	if side == "" && s.game != nil {
+		side = s.game.RobotColor().String()
+	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
@@ -712,9 +791,9 @@ func (s *Server) handleVisionScan(w http.ResponseWriter, r *http.Request) {
 			s.badRequest(w, derr)
 			return
 		}
-		res, err = rec.Scan(ctx, frame, req.SideToMove)
+		res, err = rec.Scan(ctx, frame, side)
 	} else {
-		res, err = s.vision.Scan(ctx, req.SideToMove)
+		res, err = s.vision.Scan(ctx, side)
 	}
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
@@ -727,10 +806,12 @@ func (s *Server) handleVisionScan(w http.ResponseWriter, r *http.Request) {
 		apply = *req.Apply
 	}
 	if apply && s.game != nil {
-		if state, lerr := s.game.LoadFEN(res.FEN); lerr == nil {
-			resp["state"] = state
-		} else {
+		sync, lerr := s.game.SyncFEN(res.FEN)
+		if lerr != nil {
 			resp["apply_error"] = lerr.Error()
+		} else {
+			resp["state"] = sync.State
+			resp["applied"] = sync
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -990,9 +1071,10 @@ const indexHTML = `<!doctype html>
 <tr><td>GET</td><td><code>/api/health</code></td><td>Server, engine and robot status</td></tr>
 <tr><td>GET</td><td><code>/api/board</code></td><td>Current position, legal moves, status</td></tr>
 <tr><td>GET</td><td><code>/api/moves?square=e2</code></td><td>Legal moves (optionally from a square)</td></tr>
-<tr><td>POST</td><td><code>/api/board/reset</code></td><td>Reset to the opening position</td></tr>
+<tr><td>POST</td><td><code>/api/board/reset</code></td><td>Reset to the opening position, keeping the colours</td></tr>
 <tr><td>POST</td><td><code>/api/board/load</code></td><td>Load a position from FEN</td></tr>
-<tr><td>POST</td><td><code>/api/move</code></td><td>Play and physically execute a move</td></tr>
+<tr><td>POST</td><td><code>/api/game/new</code></td><td>New game; pick the human's colour (<code>{"human_color":"black"}</code>)</td></tr>
+<tr><td>POST</td><td><code>/api/move</code></td><td>Record a move the human played by hand (no arm)</td></tr>
 <tr><td>GET</td><td><code>/api/robot/status</code></td><td>Robot status and joint angles</td></tr>
 <tr><td>POST</td><td><code>/api/robot/home</code></td><td>Home the arm (G28)</td></tr>
 <tr><td>POST</td><td><code>/api/robot/calibrate</code></td><td>Home and report endstops</td></tr>
@@ -1000,14 +1082,14 @@ const indexHTML = `<!doctype html>
 <tr><td>POST</td><td><code>/api/robot/move</code></td><td>Raw physical move between squares</td></tr>
 <tr><td>POST</td><td><code>/api/robot/raw</code></td><td>Send a raw G-code command</td></tr>
 <tr><td>GET</td><td><code>/api/engine</code></td><td>Engine name and author</td></tr>
-<tr><td>POST</td><td><code>/api/engine/analyze</code></td><td>Analyse a position (info lines)</td></tr>
-<tr><td>POST</td><td><code>/api/engine/bestmove</code></td><td>Best move for a position</td></tr>
-<tr><td>POST</td><td><code>/api/engine/play</code></td><td>Engine plays the current position</td></tr>
+<tr><td>POST</td><td><code>/api/engine/analyze</code></td><td>Analyse a position (refused on the human's turn)</td></tr>
+<tr><td>POST</td><td><code>/api/engine/bestmove</code></td><td>Best move for a position (refused on the human's turn)</td></tr>
+<tr><td>POST</td><td><code>/api/engine/play</code></td><td>Engine plays the robot's side on the arm (<code>{"execute":false}</code> to move it logically only)</td></tr>
 <tr><td>GET</td><td><code>/api/camera</code></td><td>USB camera status</td></tr>
 <tr><td>POST</td><td><code>/api/camera/snapshot</code></td><td>Grab a frame (image/jpeg)</td></tr>
 <tr><td>GET</td><td><code>/api/vision</code></td><td>Detector, model and calibration state</td></tr>
 <tr><td>POST</td><td><code>/api/vision/detect</code></td><td>Detect pieces in a frame</td></tr>
-<tr><td>POST</td><td><code>/api/vision/scan</code></td><td>Recognise the board into FEN</td></tr>
+<tr><td>POST</td><td><code>/api/vision/scan</code></td><td>Recognise the board; record a human move or load the FEN</td></tr>
 <tr><td>POST</td><td><code>/api/vision/calibrate</code></td><td>Get/set the board corner calibration</td></tr>
 <tr><td>POST</td><td><code>/api/vision/train</code></td><td>Train the YOLOv8-nano model</td></tr>
 <tr><td>GET</td><td><code>/api/vision/train/status</code></td><td>Training progress</td></tr>
@@ -1017,9 +1099,10 @@ const indexHTML = `<!doctype html>
 <tr><td>POST</td><td><code>/api/hmi/event</code></td><td>Simulate a local button press</td></tr>
 </table>
 <h2>Example</h2>
-<pre>curl -s -XPOST localhost:8080/api/engine/bestmove \
-  -H 'Content-Type: application/json' \
-  -d '{"fen":"startpos","movetime_ms":500}'</pre>
+<pre>curl -s -XPOST localhost:8080/api/game/new \
+  -H 'Content-Type: application/json' -d '{"human_color":"black"}'
+curl -s -XPOST localhost:8080/api/engine/play \
+  -H 'Content-Type: application/json' -d '{"movetime_ms":500}'</pre>
 </body>
 </html>
 `

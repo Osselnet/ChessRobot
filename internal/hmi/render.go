@@ -95,7 +95,13 @@ func (h *HMI) idleLines() []string {
 	if h.game != nil {
 		st := h.game.State()
 		side = titleCase(st.SideToMove)
-		turn = side + " to move"
+		// The sides are fixed before the game starts, so the panel names the
+		// player of the side it is now up to move.
+		who := "you"
+		if st.RobotToMove {
+			who = "robot"
+		}
+		turn = side + ": " + who
 		switch st.Status {
 		case "check":
 			turn = side + ": check"

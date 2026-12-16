@@ -2,6 +2,8 @@ package hmi
 
 import (
 	"fmt"
+
+	"github.com/chessrobot/mcp-server/internal/chess"
 )
 
 // menuItem is one entry of the on-device menu.
@@ -14,10 +16,9 @@ type menuItem struct {
 // NEXT from the last entry returns to the first and PREV goes the other way.
 func (h *HMI) menuItems() []menuItem {
 	return []menuItem{
-		{"New game", func(h *HMI) {
-			h.game.Reset()
-			h.setMessage("New game")
-		}},
+		{"New game", func(h *HMI) { h.startGame(h.game.HumanColor()) }},
+		{"Play as White", func(h *HMI) { h.startGame(chess.White) }},
+		{"Play as Black", func(h *HMI) { h.startGame(chess.Black) }},
 		{"Engine move", func(h *HMI) { h.runEngineMove() }},
 		{"Scan board", func(h *HMI) { h.runScanBoard() }},
 		{"Home robot", func(h *HMI) {
@@ -33,11 +34,27 @@ func (h *HMI) menuItems() []menuItem {
 	}
 }
 
-// runEngineMove asks the engine for a move, then plays it via the shared game
-// state (so the web API and the LCD stay in sync).
+// startGame starts a new game with the human playing human. The colour is
+// chosen before the game starts and then holds for the whole game: the engine
+// plays the other side and the arm moves its pieces.
+func (h *HMI) startGame(human chess.Color) {
+	if _, err := h.game.NewGame(human); err != nil {
+		h.setMessage("Err: " + err.Error())
+		return
+	}
+	h.setMessage("You play " + titleCase(human.String()))
+}
+
+// runEngineMove asks the engine for a move for the robot's side, then plays it
+// via the shared game state (so the web API and the LCD stay in sync). The
+// engine never moves the human's pieces.
 func (h *HMI) runEngineMove() {
 	if h.engine == nil {
 		h.setMessage("No engine")
+		return
+	}
+	if !h.game.RobotToMove() {
+		h.setMessage("Your move")
 		return
 	}
 	h.runAsync("Thinking...", func() error {
@@ -48,7 +65,7 @@ func (h *HMI) runEngineMove() {
 		if best == "" || best == "(none)" {
 			return fmt.Errorf("no move")
 		}
-		res, err := h.game.Move(best, true)
+		res, err := h.game.EngineMove(best, true)
 		if err != nil {
 			return err
 		}
@@ -58,7 +75,8 @@ func (h *HMI) runEngineMove() {
 }
 
 // runScanBoard captures the physical board with the camera, recognises the
-// pieces and loads the result into the shared game state.
+// pieces and reconciles the result with the shared game state: a move the human
+// made by hand is recorded, anything else loads the scanned position.
 func (h *HMI) runScanBoard() {
 	if h.vision == nil {
 		h.setMessage("No camera")
@@ -69,8 +87,12 @@ func (h *HMI) runScanBoard() {
 		if err != nil {
 			return err
 		}
-		if _, err := h.game.LoadFEN(fen); err != nil {
+		res, err := h.game.SyncFEN(fen)
+		if err != nil {
 			return err
+		}
+		if res.Move != "" {
+			h.lastMove = res.SAN
 		}
 		return nil
 	}, "Board synced")

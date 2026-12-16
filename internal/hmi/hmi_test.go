@@ -144,7 +144,7 @@ func TestMenuNavigation(t *testing.T) {
 	if got := h.Snapshot().Cursor; got != 1 {
 		t.Fatalf("cursor after next = %d", got)
 	}
-	if !strings.Contains(strings.Join(disp.Lines(), "\n"), "> Engine move") {
+	if !strings.Contains(strings.Join(disp.Lines(), "\n"), "> Play as White") {
 		t.Fatalf("cursor not moved: %v", disp.Lines())
 	}
 
@@ -175,7 +175,7 @@ func TestSharedStateReflectedOnScreen(t *testing.T) {
 	h, g, disp, _ := newTestHMI(t)
 
 	// A move made through the shared game (as the web API would) must show up.
-	if _, err := g.Move("e2e4", false); err != nil {
+	if _, err := g.HumanMove("e2e4"); err != nil {
 		t.Fatalf("move: %v", err)
 	}
 	h.renderOnce()
@@ -186,17 +186,87 @@ func TestSharedStateReflectedOnScreen(t *testing.T) {
 	if !strings.Contains(screen, "Black") {
 		t.Fatalf("screen missing side to move:\n%s", screen)
 	}
+	// The panel names the player of the side to move: after the human's e4 the
+	// robot (playing Black) is up.
+	if !strings.Contains(screen, "Black: robot") {
+		t.Fatalf("screen does not name the robot's side:\n%s", screen)
+	}
 }
 
 func TestNewGameResetsBoard(t *testing.T) {
 	h, g, _, _ := newTestHMI(t)
-	if _, err := g.Move("e2e4", false); err != nil {
+	if _, err := g.HumanMove("e2e4"); err != nil {
 		t.Fatalf("move: %v", err)
 	}
 	items := h.menuItems()
-	items[0].run(h) // "New game"
+	items[0].run(h) // "New game" keeps the chosen colour
 	if got := g.FEN(); !strings.HasPrefix(got, "rnbqkbnr/pppppppp") {
 		t.Fatalf("fen after new game = %s", got)
+	}
+	if got := g.HumanColor().String(); got != "white" {
+		t.Fatalf("human colour after new game = %s", got)
+	}
+}
+
+func TestMenuPicksColourBeforeGame(t *testing.T) {
+	h, g, _, _ := newTestHMI(t)
+	items := h.menuItems()
+	items[2].run(h) // "Play as Black"
+	if got := g.HumanColor().String(); got != "black" {
+		t.Fatalf("human colour = %s, want black", got)
+	}
+	if !g.RobotToMove() {
+		t.Fatal("with the human playing Black, the robot moves first")
+	}
+	// The human may not move White's pieces...
+	if _, err := g.HumanMove("e2e4"); err == nil {
+		t.Fatal("a human move as White must be refused when the human plays Black")
+	}
+	// ...and after the robot's reply the human plays Black.
+	if _, err := g.EngineMove("e2e4", false); err != nil {
+		t.Fatalf("engine move: %v", err)
+	}
+	if _, err := g.HumanMove("e7e5"); err != nil {
+		t.Fatalf("black human move: %v", err)
+	}
+	if !g.RobotToMove() {
+		t.Fatal("after the human's reply the robot should be to move")
+	}
+}
+
+// fakeEngine returns a fixed best move.
+type fakeEngine struct{ move string }
+
+func (f fakeEngine) BestMove(string, []string) (string, error) { return f.move, nil }
+func (f fakeEngine) Name() string                              { return "fake" }
+
+func TestEngineMoveOnlyForRobotSide(t *testing.T) {
+	ctrl := robot.NewController(nil, robot.DefaultConfig(), robot.DefaultDimensions())
+	g := game.New(ctrl)
+	disp := NewMemoryDisplay()
+	h := New(Config{Width: 16, Height: 4, LongPress: time.Millisecond}, disp, NewMockSource(), g, ctrl, fakeEngine{move: "e7e5"}, testLogger())
+
+	// It is the human's turn (White): the engine keeps out of the way.
+	h.runEngineMove()
+	if got := g.FEN(); !strings.HasPrefix(got, "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP") {
+		t.Fatalf("engine moved on the human's turn: fen = %s", got)
+	}
+
+	// After the human's move the engine plays the robot's side. The move runs in
+	// the background (busy screen), so wait for it to land.
+	if _, err := g.HumanMove("e2e4"); err != nil {
+		t.Fatalf("human move: %v", err)
+	}
+	h.runEngineMove()
+	deadline := time.Now().Add(5 * time.Second)
+	for !g.HumanToMove() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !g.HumanToMove() {
+		t.Fatal("engine move was not recorded")
+	}
+	if got := g.FEN(); !strings.HasPrefix(got, "rnbqkbnr/pppp1ppp/8/4p3") {
+		t.Fatalf("fen after engine reply = %s", got)
 	}
 }
 

@@ -122,9 +122,18 @@ func TestBoardAndMove(t *testing.T) {
 	if board.SideToMove != "white" || !strings.HasPrefix(board.FEN, "rnbqkbnr") {
 		t.Errorf("initial board = %+v", board)
 	}
+	if board.HumanSide != "white" || board.RobotSide != "black" || !board.HumanToMove {
+		t.Errorf("sides = human %q robot %q human_to_move %v", board.HumanSide, board.RobotSide, board.HumanToMove)
+	}
 
-	// Play a legal move (execute=false so no hardware is consulted).
-	rec = do(t, s, http.MethodPost, "/api/move", `{"move":"e2e4","execute":false}`)
+	// An illegal human move is rejected with 422.
+	rec = do(t, s, http.MethodPost, "/api/move", `{"move":"e2e5"}`)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Errorf("illegal move status = %d, want 422", rec.Code)
+	}
+
+	// The human moves the piece by hand; /api/move only records it.
+	rec = do(t, s, http.MethodPost, "/api/move", `{"move":"e2e4"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("move status = %d, body=%s", rec.Code, rec.Body.String())
 	}
@@ -132,17 +141,63 @@ func TestBoardAndMove(t *testing.T) {
 	if mv.SAN != "e4" || mv.Move != "e2e4" {
 		t.Errorf("move result = %+v", mv)
 	}
-	if mv.State.SideToMove != "black" {
-		t.Errorf("side to move after e4 = %s", mv.State.SideToMove)
+	if mv.Executed {
+		t.Error("a human move must never be executed by the arm")
+	}
+	if mv.State.SideToMove != "black" || !mv.State.RobotToMove {
+		t.Errorf("side to move after e4 = %s (robot_to_move=%v)", mv.State.SideToMove, mv.State.RobotToMove)
 	}
 	if got := g.FEN(); !strings.HasPrefix(got, "rnbqkbnr/pppppppp/8/8/4P3") {
 		t.Errorf("fen after e4 = %s", got)
 	}
 
-	// An illegal move is rejected with 422.
-	rec = do(t, s, http.MethodPost, "/api/move", `{"move":"e2e5"}`)
-	if rec.Code != http.StatusUnprocessableEntity {
-		t.Errorf("illegal move status = %d, want 422", rec.Code)
+	// Moves for the robot's side are refused: the engine plays those.
+	rec = do(t, s, http.MethodPost, "/api/move", `{"move":"e7e5"}`)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("robot-side move status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestGameNewPinsHumanColour(t *testing.T) {
+	s, g := newTestServer(t, false)
+
+	rec := do(t, s, http.MethodPost, "/api/game/new", `{"human_color":"black"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("new game status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	st := decode[game.State](t, rec)
+	if st.HumanSide != "black" || st.RobotSide != "white" || !st.RobotToMove {
+		t.Fatalf("state after new game = human %q robot %q robot_to_move %v", st.HumanSide, st.RobotSide, st.RobotToMove)
+	}
+	// The human plays Black, so White's move cannot be entered by hand.
+	if rec = do(t, s, http.MethodPost, "/api/move", `{"move":"e2e4"}`); rec.Code != http.StatusForbidden {
+		t.Errorf("white move as human status = %d, want 403", rec.Code)
+	}
+
+	// Resetting keeps the colours; only a new game changes them.
+	rec = do(t, s, http.MethodPost, "/api/board/reset", "")
+	if st := decode[game.State](t, rec); st.HumanSide != "black" || st.RobotSide != "white" {
+		t.Errorf("colours after reset = human %q robot %q", st.HumanSide, st.RobotSide)
+	}
+
+	// Back to White: the human's own moves are recorded, the robot's are not.
+	rec = do(t, s, http.MethodPost, "/api/game/new", `{"human_color":"white"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("new game white status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	if rec = do(t, s, http.MethodPost, "/api/move", `{"move":"e2e4"}`); rec.Code != http.StatusOK {
+		t.Fatalf("white human move status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	if rec = do(t, s, http.MethodPost, "/api/move", `{"move":"e7e5"}`); rec.Code != http.StatusForbidden {
+		t.Errorf("black move as human status = %d, want 403", rec.Code)
+	}
+
+	// An unknown colour is rejected.
+	if rec = do(t, s, http.MethodPost, "/api/game/new", `{"human_color":"green"}`); rec.Code != http.StatusBadRequest {
+		t.Errorf("bad colour status = %d, want 400", rec.Code)
+	}
+	if got := g.HumanColor().String(); got != "white" {
+		t.Errorf("human colour after bad request = %s", got)
 	}
 }
 
@@ -177,7 +232,7 @@ func TestMovesEndpoint(t *testing.T) {
 func TestBoardResetAndLoad(t *testing.T) {
 	s, _ := newTestServer(t, false)
 
-	do(t, s, http.MethodPost, "/api/move", `{"move":"e2e4","execute":false}`)
+	do(t, s, http.MethodPost, "/api/move", `{"move":"e2e4"}`)
 	rec := do(t, s, http.MethodPost, "/api/board/reset", "")
 	st := decode[game.State](t, rec)
 	if !strings.HasPrefix(st.FEN, "rnbqkbnr/pppppppp") {
@@ -254,16 +309,36 @@ func TestEngineEndpoints(t *testing.T) {
 		t.Errorf("best move = %q, want e2e4", bm.BestMove)
 	}
 
-	rec = do(t, s, http.MethodPost, "/api/engine/analyze", `{"fen":"startpos","depth":2}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("analyze status = %d, body=%s", rec.Code, rec.Body.String())
+	// Analysis of the human's turn is refused: the human plays without hints.
+	rec = do(t, s, http.MethodPost, "/api/engine/analyze", `{"fen":"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1","depth":2}`)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("analyze human turn status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
 	}
-	an := decode[analyzeResponse](t, rec)
-	if an.BestMove != "e2e4" || len(an.Lines) == 0 {
-		t.Errorf("analyze = %+v", an)
+	// An empty FEN means the game position, which is the human's turn too.
+	rec = do(t, s, http.MethodPost, "/api/engine/bestmove", `{"depth":2}`)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("bestmove human turn status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
 	}
 
-	// Engine plays the current position and records the move.
+	// Any other position may still be analysed (drills, post-mortems).
+	rec = do(t, s, http.MethodPost, "/api/engine/analyze", `{"fen":"8/8/8/8/8/8/8/K6k w - - 0 1","depth":2}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("analyze other position status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+
+	// The engine plays only the robot's side, so it is idle while the human is
+	// to move.
+	rec = do(t, s, http.MethodPost, "/api/engine/play", `{"depth":2,"execute":false}`)
+	if rec.Code != http.StatusConflict {
+		t.Errorf("play on human turn status = %d, want 409 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// With the human playing Black, White is the robot's side and the engine
+	// plays it.
+	rec = do(t, s, http.MethodPost, "/api/game/new", `{"human_color":"black"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("new game status = %d, body=%s", rec.Code, rec.Body.String())
+	}
 	rec = do(t, s, http.MethodPost, "/api/engine/play", `{"depth":2,"execute":false}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("play status = %d, body=%s", rec.Code, rec.Body.String())
@@ -273,6 +348,9 @@ func TestEngineEndpoints(t *testing.T) {
 	}](t, rec)
 	if play.Move.SAN != "e4" {
 		t.Errorf("played move = %+v", play.Move)
+	}
+	if play.Move.State.RobotSide != "white" || !play.Move.State.HumanToMove {
+		t.Errorf("state after engine move = robot %q human_to_move %v", play.Move.State.RobotSide, play.Move.State.HumanToMove)
 	}
 }
 
